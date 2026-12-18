@@ -38,7 +38,7 @@
     routeSource: null,
     networkRoute: null,
     items: [],
-    hidden: false,
+    hidden: false, searched: false,
     enabled: new Set(), // empty = no filtering
     padding: DEFAULT_PADDING,
     busy: false,
@@ -502,7 +502,7 @@
         } catch (_) { return []; }
       }));
       state.items = mergeItems(results);
-      state.lastSearchedSig = sig;
+      state.lastSearchedSig = sig; state.searched = true; renderSearchArea();
       setStatus();
       renderMarkers();
       renderPanelCounts();
@@ -746,7 +746,7 @@
   function renderSearchArea() {
     if (searchAreaSvg) { searchAreaSvg.remove(); searchAreaSvg = null; }
     searchAreaPolys = [];
-    if (!state.map || !ensureOverlay() || !state.routeSegments || !state.routeSegments.length) return;
+    if (!state.searched || !state.map || !ensureOverlay() || !state.routeSegments || !state.routeSegments.length) return;
     searchAreaSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     searchAreaSvg.style.cssText = "position:absolute;left:0;top:0;overflow:visible;pointer-events:none;";
     searchAreaSvg.style.display = state.hidden ? "none" : "";
@@ -843,7 +843,7 @@
         pad.value = v;
         if (v === state.padding) return;
         state.padding = v;
-        state.items = [];
+        state.items = []; state.searched = false;
         renderMarkers();
         renderSearchArea();
         renderPanelCounts();
@@ -954,7 +954,7 @@
   // ---------- main loop ----------
   function clearResults() {
     clearTimeout(state.debounce);
-    state.items = [];
+    state.items = []; state.searched = false;
     state.networkRoute = null;
     state.routeSig = state.lastSearchedSig = null;
     state.routeSegments = null;
@@ -991,7 +991,7 @@
     }
     const sig = signature(flat);
     if (sig !== state.routeSig) {
-      state.routeSig = sig;
+      state.routeSig = sig; state.searched = false;
       state.route = flat;
       state.routeSegments = segs;
       renderSearchArea();
