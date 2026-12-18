@@ -152,6 +152,10 @@
     } catch (_) { return false; }
   }
 
+  const capturedStale = () => {
+    try { const c = state.capturedMap && state.capturedMap.getContainer(); return !c || !c.isConnected || c.offsetWidth === 0; } catch (_) { return true; }
+  };
+
   // Mapbox's Evented does `this._listeners = this._listeners || {}` in on(), so an
   // inherited setter sees every evented object, including the map itself.
   (function hookEventedCapture() {
@@ -161,10 +165,24 @@
       set(v) {
         Object.defineProperty(this, "_listeners", { value: v, writable: true, configurable: true, enumerable: true });
         try {
-          if (!state.capturedMap && isRealMap(this)) {
-            state.capturedMap = this;
-            delete Object.prototype._listeners;
-          }
+          if (this !== state.capturedMap && capturedStale() && isRealMap(this)) state.capturedMap = this;
+        } catch (_) { /* ignore */ }
+      },
+    });
+  })();
+
+  // Google Maps mode: RWGPS keeps a styleless 0x0 Mapbox map and draws with google.maps instead.
+  // Every MVCObject gets `__e3_` once a listener is added, so a prototype setter sees them all.
+  state.gpolys = new Set();
+  (function hookGoogleCapture() {
+    Object.defineProperty(Object.prototype, "__e3_", {
+      configurable: true,
+      get() { return undefined; },
+      set(v) {
+        Object.defineProperty(this, "__e3_", { value: v, writable: true, configurable: true, enumerable: false });
+        try {
+          if (typeof this.getDiv === "function" && typeof this.getBounds === "function" && typeof this.getZoom === "function") state.gmap = this;
+          else if (typeof this.getPath === "function" && typeof this.setPath === "function") state.gpolys.add(this);
         } catch (_) { /* ignore */ }
       },
     });
@@ -175,7 +193,7 @@
     const origBind = Function.prototype.bind;
     Function.prototype.bind = function (thisArg, ...rest) {
       try {
-        if (!state.capturedMap && thisArg && typeof thisArg === "object" && isRealMap(thisArg)) {
+        if (thisArg && typeof thisArg === "object" && thisArg !== state.capturedMap && capturedStale() && isRealMap(thisArg)) {
           state.capturedMap = thisArg;
         }
       } catch (_) { /* ignore */ }
@@ -218,6 +236,67 @@
     if (state.capturedMap) return state.capturedMap;
     if (document.querySelector(".mapboxgl-map, .maplibregl-map")) return scanForMap();
     return null;
+  }
+
+  // Google basemap mode: expose the google.maps.Map through the small subset of the Mapbox API we use.
+  function googleShim(g) {
+    if (state.gshim && state.gshim.g === g) return state.gshim;
+    const ov = new google.maps.OverlayView();
+    ov.onAdd = ov.draw = ov.onRemove = () => {};
+    ov.setMap(g);
+    const off = { x: -1e5, y: -1e5 };
+    state.gshim = {
+      g,
+      isGoogle: true,
+      getContainer: () => g.getDiv(),
+      getCanvasContainer: () => g.getDiv(),
+      project([lon, lat]) {
+        try {
+          const pr = ov.getProjection();
+          const p = pr && pr.fromLatLngToContainerPixel(new google.maps.LatLng(lat, lon));
+          return p ? { x: p.x, y: p.y } : off;
+        } catch (_) { return off; }
+      },
+      on(ev, fn) {
+        const evs = ev === "move" ? ["bounds_changed", "zoom_changed", "center_changed"] : ev === "resize" ? ["bounds_changed"] : [ev];
+        evs.forEach((e) => g.addListener(e, fn));
+      },
+    };
+    return state.gshim;
+  }
+
+  // The Google map is only used while the (styleless, 0x0) Mapbox map is not the visible one.
+  function pickMap() {
+    const mb = findMap();
+    let mbOk = false;
+    try { mbOk = !!(mb && mb.getStyle && mb.getStyle() && mb.getContainer().offsetWidth > 0); } catch (_) { /* ignore */ }
+    if (mbOk) return mb;
+    const g = state.gmap;
+    try {
+      if (g && window.google && google.maps && g.getDiv().isConnected && g.getDiv().offsetWidth > 0) return googleShim(g);
+    } catch (_) { /* ignore */ }
+    return mb;
+  }
+
+  // Each route leg is drawn as two identical polylines (casing + stroke); short ones are connector stubs.
+  function googleRoute() {
+    const seen = new Set();
+    const segments = [];
+    for (const p of state.gpolys) {
+      try {
+        if (!p.getMap() || p.get("visible") === false) continue;
+        const path = p.getPath();
+        const n = path.getLength();
+        if (n < 10) continue;
+        const pts = [];
+        for (let i = 0; i < n; i++) { const ll = path.getAt(i); pts.push([ll.lng(), ll.lat()]); }
+        const key = n + "|" + pts[0] + "|" + pts[n - 1];
+        if (seen.has(key)) continue;
+        seen.add(key);
+        segments.push(pts);
+      } catch (_) { /* ignore */ }
+    }
+    return segments.length ? { segments, layer: "google" } : null;
   }
 
 
@@ -305,6 +384,32 @@
     };
   }
 
+  const geoDataCache = {};
+  // Console diagnostic: randoshopper.debugRouteCandidates()
+  window.randoshopper.debugRouteCandidates = function () {
+    const polys = [...state.gpolys].map((p) => {
+      let len = -1, first, last, map = null;
+      try { len = p.getPath().getLength(); first = p.getPath().getAt(0).toJSON(); last = p.getPath().getAt(len - 1).toJSON(); map = !!p.getMap(); } catch (_) { /* ignore */ }
+      return { len, first, last, onMap: map };
+    });
+    console.log("[rs debug] google map:", state.gmap, "polylines:", polys.length);
+    console.table(polys);
+    const map = state.map;
+    if (!map) { console.log("[rs debug] no map"); return; }
+    if (!map.getStyle || !map.getStyle()) { console.log("[rs debug] map has no style", map); return; }
+    const rows = [];
+    for (const layer of map.getStyle().layers || []) {
+      if (layer.type !== "line" || !layer.source) continue;
+      const src = map.getSource(layer.source);
+      if (!src || src.type !== "geojson") continue;
+      let n = -1;
+      try { n = map.querySourceFeatures(layer.source).length; } catch (_) { /* ignore */ }
+      rows.push({ layer: layer.id, source: layer.source, hasData: !!src._data, cached: !!geoDataCache[layer.source], queryFeatures: n });
+    }
+    console.table(rows);
+    console.log("routeFromMap:", routeFromMap(map), "map is current:", !!map.getStyle);
+  };
+
   function routeFromMap(map) {
     let style;
     try { style = map.getStyle(); } catch (_) { return null; }
@@ -327,6 +432,16 @@
       if (!data && typeof src.serialize === "function") data = src.serialize().data;
       const pred = layerFilterPredicate(map, layer.id);
       let segments = data && typeof data === "object" ? geojsonSegments(data, pred) : [];
+      // Newer MapLibre keeps the GeoJSON in a worker: fetch it async and use the last resolved copy.
+      if (!segments.length && typeof src.getData === "function") {
+        try {
+          const p = src.getData();
+          if (p && typeof p.then === "function") p.then((d) => { geoDataCache[layer.source] = d; }).catch(() => {});
+          else if (p) geoDataCache[layer.source] = p;
+        } catch (_) { /* ignore */ }
+        const cached = geoDataCache[layer.source];
+        if (cached) segments = geojsonSegments(cached, pred);
+      }
       if (!segments.length) {
         try {
           const feats = map.querySourceFeatures(layer.source);
@@ -405,10 +520,12 @@
   hookNetwork();
 
   function currentRoute() {
-    if (state.map) {
+    if (state.map && state.map.isGoogle) {
+      const g = googleRoute();
+      if (g) return g;
+    } else if (state.map) {
       const r = routeFromMap(state.map);
       if (r) return r;
-      return null;
     }
     if (state.networkRoute) return { segments: [state.networkRoute], layer: "network" };
     return null;
@@ -967,12 +1084,13 @@
   function tick() {
     const inPlanner = /\/routes\/(new|[^/]+\/edit)(\/|$)/.test(location.pathname);
     mountPanel(inPlanner);
-    if (!state.map || !state.map.getStyle) {
-      state.map = findMap();
-      if (state.map) {
-        ensureOverlay();
-        renderMarkers();
-      }
+    const want = pickMap();
+    if (want && want !== state.map) {
+      if (overlay) { overlay.remove(); overlay = null; }
+      state.map = want;
+      ensureOverlay();
+      renderMarkers();
+      renderSearchArea();
     } else if (overlay && !overlay.isConnected) {
       overlay = null;
       ensureOverlay();
